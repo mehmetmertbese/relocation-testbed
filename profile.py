@@ -35,11 +35,41 @@ import geni.rspec.pg as pg
 UBUNTU22 = "urn:publicid:IDN+emulab.net+image+emulab-ops//UBUNTU22-64-STD"
 
 pc = portal.Context()
-pc.defineParameter("hwtype", "Hardware type (empty for any)", portal.ParameterType.NODETYPE, "",
-                   longDescription="Used for all nodes. One experiment port is enough with multiplexing.")
-pc.defineParameter("siteHwtype", "Hardware type for the two site nodes (empty: same as above)",
-                   portal.ParameterType.NODETYPE, "",
-                   longDescription="The UPF sites build and run BESS; give them bigger machines if you like.")
+# Hardware. Precedence per node: pinNodes > per-node override > role type > default.
+NODE_ROLES = [  # (node, role)
+    ("core-p", "router"), ("agg-pe", "router"), ("edge-dc-pe", "router"),
+    ("central-dc-pe", "router"), ("dn-pe", "router"),
+    ("edge-site", "site"), ("central-site", "site"),
+    ("gnb", "gnb"), ("dn-host", "dnhost"), ("core", "core"),
+]
+pc.defineParameterGroup("hw", "Node types")
+pc.defineParameter("hwtype", "Default (empty for any)", portal.ParameterType.NODETYPE, "", groupId="hw",
+                   longDescription="Used for every node whose role type below is left empty.")
+pc.defineParameter("gnbHwtype", "gNB", portal.ParameterType.NODETYPE, "", groupId="hw")
+pc.defineParameter("routerHwtype", "Routers (core-p and the four PEs)", portal.ParameterType.NODETYPE, "",
+                   groupId="hw")
+pc.defineParameter("siteHwtype", "UPF sites (edge-site, central-site)", portal.ParameterType.NODETYPE, "",
+                   groupId="hw",
+                   longDescription="Pick a type with a DPDK-capable NIC if you plan DPDK mode "
+                   "(the profile itself runs BESS in af_packet mode, which works on any NIC).")
+pc.defineParameter("coreHwtype", "Core (SMF and PFCP proxy)", portal.ParameterType.NODETYPE, "", groupId="hw")
+pc.defineParameter("dnhostHwtype", "DN host", portal.ParameterType.NODETYPE, "", groupId="hw")
+ROLE_PARAM = {"router": "routerHwtype", "site": "siteHwtype", "gnb": "gnbHwtype",
+              "dnhost": "dnhostHwtype", "core": "coreHwtype"}
+
+def override_param(node):
+    return "hw_" + node.replace("-", "_")
+
+pc.defineParameterGroup("hwnode", "Per-node type overrides")
+for node, role in NODE_ROLES:
+    if role in ("router", "site"):  # roles with more than one node
+        pc.defineParameter(override_param(node), node, portal.ParameterType.NODETYPE, "",
+                           groupId="hwnode", advanced=True,
+                           longDescription="Overrides the %s type for %s only." % (role, node))
+pc.defineParameter("pinNodes", "Pin roles to specific machines (optional)", portal.ParameterType.STRING, "",
+                   longDescription="Comma-separated node=machine pairs, e.g. "
+                   "'edge-site=pc705,central-site=pc706,core=pc710'. The machine name is the "
+                   "cluster's node name (component ID). Unlisted nodes are chosen by CloudLab.")
 pc.defineParameter("image", "Disk image", portal.ParameterType.IMAGE, UBUNTU22, advanced=True)
 pc.defineParameter("upfRef", "omec-project/upf git ref", portal.ParameterType.STRING, "main")
 pc.defineParameter("autoStart", "Build and start everything at boot", portal.ParameterType.BOOLEAN, True)
@@ -86,12 +116,32 @@ COMMANDS = {
     "core": S + "setup-core.sh",
 }
 
+pins = {}
+for item in [x.strip() for x in params.pinNodes.split(",") if x.strip()]:
+    if "=" not in item:
+        pc.reportError(portal.ParameterError("pinNodes: '%s' is not node=machine" % item, ["pinNodes"]))
+        continue
+    node_name, machine = [x.strip() for x in item.split("=", 1)]
+    if node_name not in COMMANDS:
+        pc.reportError(portal.ParameterError(
+            "pinNodes: unknown node '%s' (nodes: %s)" % (node_name, ", ".join(sorted(COMMANDS))), ["pinNodes"]))
+        continue
+    if machine in pins.values():
+        pc.reportError(portal.ParameterError("pinNodes: machine '%s' is used twice" % machine, ["pinNodes"]))
+        continue
+    pins[node_name] = machine
+pc.verifyParameters()
+
 nodes = {}
 for name, cmd in COMMANDS.items():
     n = request.RawPC(name)
     n.disk_image = params.image
-    hw = params.siteHwtype if name.endswith("-site") and params.siteHwtype else params.hwtype
-    if hw:
+    role = dict(NODE_ROLES)[name]
+    hw = (getattr(params, override_param(name), "") if role in ("router", "site") else "") \
+        or getattr(params, ROLE_PARAM[role]) or params.hwtype
+    if name in pins:
+        n.component_id = pins[name]   # a pinned machine fixes the hardware type
+    elif hw:
         n.hardware_type = hw
     if not params.autoStart:
         cmd = "echo autoStart off: run %s by hand" % cmd.replace("sudo bash ", "")
